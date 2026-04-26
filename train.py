@@ -22,10 +22,23 @@ def load_data():
     return np.array(X), np.array(y)
 
 
+def mirror_augment(X, y):
+    """
+    Flip x coordinates (every 3rd value starting at index 0) to simulate
+    the opposite hand. Doubles the dataset without any extra data collection.
+    """
+    X_mirror = X.copy()
+    X_mirror[:, 0::3] *= -1
+    return np.concatenate([X, X_mirror]), np.concatenate([y, y])
+
+
 print("Loading data...")
 X, y = load_data()
+print(f"  {len(X)} real samples across {len(sorted(set(y)))} classes")
+
+X, y = mirror_augment(X, y)
 labels = sorted(set(y))
-print(f"  {len(X)} samples across {len(labels)} classes: {labels}")
+print(f"  {len(X)} samples after mirror augmentation")
 
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=0.2, random_state=42, stratify=y

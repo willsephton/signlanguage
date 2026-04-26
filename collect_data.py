@@ -122,11 +122,11 @@ with mp_vision.HandLandmarker.create_from_options(options) as landmarker:
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
             feedback_timer -= 1
 
-        cv2.imshow("Collect Data — press A-Z to select sign, SPACE to save", frame)
+        cv2.imshow("Collect Data - press A-Z to select sign, SPACE to save", frame)
 
         key = cv2.waitKey(1) & 0xFF
 
-        if key == ord("q"):
+        if key == ord("]"):
             break
         elif key == ord(" "):
             if not current_label:
