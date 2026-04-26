@@ -4,15 +4,16 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
 import numpy as np
 import joblib
+import time
 from collections import deque, Counter
 
 MODEL_PATH = "hand_landmarker.task"
 CLASSIFIER_PATH = "models/model.pkl"
 LABELS_PATH = "models/labels.pkl"
 
-# How many recent frames to consider when smoothing the prediction.
-# Higher = more stable but slower to react to a new sign.
-SMOOTHING_WINDOW = 10
+SMOOTHING_WINDOW = 10   # frames to majority-vote over
+HOLD_SECONDS = 1.2      # how long to hold a sign before it appends
+COOLDOWN = 1.0          # seconds before the same letter can append again
 
 HAND_CONNECTIONS = [
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -42,6 +43,14 @@ def normalize_landmarks(landmarks):
     return coords.flatten().tolist()
 
 
+def draw_progress_bar(frame, x, y, width, height, progress, colour):
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (60, 60, 60), -1)
+    fill = int(width * progress)
+    if fill > 0:
+        cv2.rectangle(frame, (x, y), (x + fill, y + height), colour, -1)
+    cv2.rectangle(frame, (x, y), (x + width, y + height), (120, 120, 120), 1)
+
+
 classifier = joblib.load(CLASSIFIER_PATH)
 labels = joblib.load(LABELS_PATH)
 print(f"Model loaded — knows: {labels}")
@@ -59,6 +68,14 @@ cap = cv2.VideoCapture(0)
 timestamp_ms = 0
 prediction_buffer = deque(maxlen=SMOOTHING_WINDOW)
 
+# Word builder state
+word = ""
+hold_letter = None
+hold_start = None
+last_appended_letter = None
+last_append_time = 0
+flash_timer = 0
+
 with mp_vision.HandLandmarker.create_from_options(options) as landmarker:
     while True:
         ret, frame = cap.read()
@@ -67,12 +84,15 @@ with mp_vision.HandLandmarker.create_from_options(options) as landmarker:
 
         frame = cv2.flip(frame, 1)
         timestamp_ms += 33
+        h, w = frame.shape[:2]
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         result = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-        h, w = frame.shape[:2]
+        smoothed = None
+        confidence = 0.0
+        progress = 0.0
 
         if result.hand_landmarks:
             landmarks = result.hand_landmarks[0]
@@ -82,31 +102,92 @@ with mp_vision.HandLandmarker.create_from_options(options) as landmarker:
             proba = classifier.predict_proba([features])[0]
             confidence = proba.max()
             raw_prediction = labels[proba.argmax()]
-
             prediction_buffer.append(raw_prediction)
             smoothed = Counter(prediction_buffer).most_common(1)[0][0]
 
-            # Large letter display
-            cv2.rectangle(frame, (0, h - 160), (w, h), (20, 20, 20), -1)
-            cv2.putText(frame, smoothed, (30, h - 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 4.5, (255, 255, 255), 8)
-            cv2.putText(frame, f"{confidence * 100:.0f}% confidence",
-                        (200, h - 45), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (180, 180, 180), 2)
+            # Hold detection
+            if smoothed == hold_letter:
+                held_for = time.time() - hold_start
+                in_cooldown = (
+                    smoothed == last_appended_letter
+                    and time.time() - last_append_time < COOLDOWN
+                )
+                if in_cooldown:
+                    progress = 0.0
+                else:
+                    progress = min(held_for / HOLD_SECONDS, 1.0)
+                    if held_for >= HOLD_SECONDS:
+                        word += smoothed
+                        last_appended_letter = smoothed
+                        last_append_time = time.time()
+                        hold_start = time.time()
+                        flash_timer = 25
+            else:
+                hold_letter = smoothed
+                hold_start = time.time()
+                progress = 0.0
         else:
             prediction_buffer.clear()
-            cv2.rectangle(frame, (0, h - 160), (w, h), (20, 20, 20), -1)
-            cv2.putText(frame, "Show your hand", (30, h - 55),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (100, 100, 100), 2)
+            hold_letter = None
+            hold_start = None
 
-        # Top hint bar
-        cv2.rectangle(frame, (0, 0), (w, 36), (30, 30, 30), -1)
-        known = "  ".join(str(l) for l in labels)
-        cv2.putText(frame, f"Knows: {known}    Q = quit",
-                    (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (160, 160, 160), 1)
+        # ── Drawing ────────────────────────────────────────────────────
+
+        # Word bar (top)
+        cv2.rectangle(frame, (0, 0), (w, 70), (20, 20, 20), -1)
+        display_word = word if word else "start signing..."
+        word_colour = (255, 255, 255) if word else (80, 80, 80)
+        cv2.putText(frame, display_word, (14, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.4, word_colour, 2)
+
+        # Flash overlay when a letter appends
+        if flash_timer > 0:
+            overlay = frame.copy()
+            cv2.rectangle(overlay, (0, 0), (w, h), (0, 220, 120), -1)
+            alpha = (flash_timer / 25) * 0.25
+            cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
+            flash_timer -= 1
+
+        # Bottom bar
+        cv2.rectangle(frame, (0, h - 130), (w, h), (20, 20, 20), -1)
+
+        if smoothed:
+            # Large current letter
+            cv2.putText(frame, smoothed, (20, h - 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 3.8, (255, 255, 255), 7)
+
+            # Confidence
+            cv2.putText(frame, f"{confidence * 100:.0f}%",
+                        (150, h - 75), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (160, 160, 160), 1)
+
+            # Progress bar
+            bar_colour = (80, 80, 80) if progress == 0.0 and hold_letter == last_appended_letter else (0, 200, 120)
+            draw_progress_bar(frame, 150, h - 55, w - 170, 22, progress, bar_colour)
+            cv2.putText(frame, "hold to add", (150, h - 62),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (120, 120, 120), 1)
+        else:
+            cv2.putText(frame, "show your hand", (20, h - 50),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.1, (80, 80, 80), 2)
+
+        # Controls hint
+        cv2.rectangle(frame, (0, h - 155), (w, h - 130), (30, 30, 30), -1)
+        cv2.putText(frame, "BACKSPACE = delete    SPACE = add space    C = clear    Q = quit",
+                    (10, h - 136), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (120, 120, 120), 1)
 
         cv2.imshow("Sign Language Recognizer", frame)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
             break
+        elif key == 8:          # backspace
+            word = word[:-1]
+        elif key == ord(" "):   # space
+            word += " "
+        elif key == ord("c"):   # clear
+            word = ""
 
 cap.release()
 cv2.destroyAllWindows()
+
+if word.strip():
+    print(f"\nFinal word/phrase: {word}")
